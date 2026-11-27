@@ -1,0 +1,39 @@
+#!/bin/sh
+# Hook de segurança pre-commit: bloqueia envio acidental de credenciais, certificados ou executáveis
+
+FORBIDDEN_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)\.env($|\.)|\.(exe|pfx|p12|pem|key)$' | grep -v '\.env\.example$' || true)
+if [ -n "$FORBIDDEN_FILES" ]; then
+  echo "ERRO DE SEGURANCA: Tentativa de commit de arquivo sensivel bloqueada:"
+  echo "$FORBIDDEN_FILES"
+  exit 1
+fi
+
+# Se existir um .env local, garante que nenhum valor real dele apareça nos arquivos adicionados ao commit
+if [ -f ".env" ]; then
+  node -e '
+    const fs = require("node:fs");
+    const { execSync } = require("node:child_process");
+    const secrets = [];
+    for (const line of fs.readFileSync(".env", "utf8").split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t.startsWith("#") || !t.includes("=")) continue;
+      const val = t.slice(t.indexOf("=") + 1).trim().replace(/^["'\'']|["'\'']$/g, "");
+      if (val.length >= 8) secrets.push(val);
+    }
+    const staged = execSync("git diff --cached --name-only --diff-filter=ACM", { encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const file of staged) {
+      if (!fs.existsSync(file)) continue;
+      const content = fs.readFileSync(file, "utf8");
+      for (const s of secrets) {
+        if (content.includes(s)) {
+          console.error(`ERRO DE SEGURANCA: Credencial do .env detectada dentro do arquivo "${file}"! Commit bloqueado.`);
+          process.exit(1);
+        }
+      }
+    }
+  ' || exit 1
+fi
+
+exit 0

@@ -1,0 +1,39 @@
+# ==========================================================
+# CREDENCIAIS E SEGREDOS (NUNCA SUBIR PARA O GIT)
+# ==========================================================
+.env
+.env.*
+*.env
+!.env.example
+secrets.*
+credentials.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+
+# ==========================================================
+# EXECUTÁVEIS COMPILADOS (PODEM CONTER RECURSOS EMBUTIDOS)
+# ==========================================================
+*.exe
+*.dll
+*.pdb
+
+# ==========================================================
+# DOCUMENTOS FISCAIS / FATURAS DE TESTE
+# ==========================================================
+*.pdf
+*.xml
+
+# ==========================================================
+# DEPENDÊNCIAS, LOGS E ARQUIVOS TEMPORÁRIOS DO SISTEMA
+# ==========================================================
+node_modules/
+npm-debug.log*
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/

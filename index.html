@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Central CT-e & Renegociação — Sankhya</title>
+  <link rel="stylesheet" href="styles.css?v=8" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-area">
+      <h1>Central CT-e — Integração Sankhya</h1>
+      <nav class="nav-tabs" id="mainTabs">
+        <button type="button" class="nav-tab active" data-tab="tabXml">
+          1. Portal XML (TOP 108 / 112)
+        </button>
+        <button type="button" class="nav-tab" data-tab="tabReneg">
+          2. Renegociação de Faturas (PDF)
+        </button>
+      </nav>
+    </div>
+    <div class="actions-row">
+      <div class="conn-status" id="connBadge">Conectando ao Sankhya...</div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- =================================================================== -->
+    <!-- ABA 1: PORTAL DE IMPORTAÇÃO DE XML (CT-e TOP 108 / 112)             -->
+    <!-- =================================================================== -->
+    <div id="tabXml" class="tab-pane">
+      <section class="card filter-bar">
+        <div class="filter-group">
+          <div class="field">
+            <label for="dateType">Tipo de Data</label>
+            <select id="dateType" class="input-sm">
+              <option value="DHIMPORT" selected>Data de Importação</option>
+              <option value="DHEMISS">Data de Emissão</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dtIni">Data Inicial</label>
+            <input type="date" id="dtIni" class="input-sm" />
+          </div>
+          <div class="field">
+            <label for="dtFim">Data Final</label>
+            <input type="date" id="dtFim" class="input-sm" />
+          </div>
+          <div class="field">
+            <label for="statusFilter">Status no Portal XML</label>
+            <select id="statusFilter" class="input-sm">
+              <option value="0" selected>0 — Pendentes</option>
+              <option value="4">4 — Com Divergência</option>
+              <option value="2">2 — Importados (na Central)</option>
+            </select>
+          </div>
+          <div class="field field-actions">
+            <button class="btn btn-primary" id="btnLoadCtes" type="button">Buscar CT-es</button>
+          </div>
+        </div>
+
+        <div class="quick-dates">
+          <span class="hint">Período rápido:</span>
+          <button class="btn btn-secondary btn-sm" type="button" data-range="0">Hoje</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-range="7">Últimos 7 dias</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-range="30">Últimos 30 dias</button>
+          <button class="btn btn-secondary btn-sm" type="button" data-range="all">Sem filtro de data</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>1. Parceiros Encontrados — Definir TOP (108 ou 112)</h2>
+            <p class="hint">Clique em TOP 108 ou TOP 112 para cada parceiro (sua escolha fica salva automaticamente).</p>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-secondary btn-sm" id="btnAll108" type="button">Todos TOP 108</button>
+            <button class="btn btn-secondary btn-sm" id="btnAll112" type="button">Todos TOP 112</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Cód. Parc.</th>
+                <th>Parceiro / Transportadora</th>
+                <th>CNPJ</th>
+                <th class="num">Qtd. CT-es</th>
+                <th class="num">Valor Total</th>
+                <th>TOP nos Arquivos</th>
+                <th>Usar TOP</th>
+              </tr>
+            </thead>
+            <tbody id="partnersBody">
+              <tr><td colspan="7" class="empty">Carregando parceiros...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>2. CT-es Encontrados</h2>
+            <p class="hint" id="summaryText">Carregando...</p>
+          </div>
+          <div class="actions-row wrap">
+            <input type="search" id="searchInput" class="input-sm" placeholder="Filtrar parceiro, nº CT-e ou chave..." />
+            <label class="field-inline" title="Data de vencimento usada apenas quando o CT-e estiver com vencimento em branco">
+              <span>Dt. Vencimento CT-e:</span>
+              <input type="date" id="dtVencCte" class="input-sm" />
+            </label>
+            <label class="field-inline" title="Confirma automaticamente a nota gerada na Central de Compras (CACSP.confirmarNota)">
+              <input type="checkbox" id="chkConfirmarNota" checked />
+              <span>Confirmar nota</span>
+            </label>
+            <label class="sim-toggle" title="Quando marcado, não grava nada no Sankhya; apenas mostra o que seria feito.">
+              <input type="checkbox" id="chkDryRun" />
+              <span>Modo Simulação</span>
+            </label>
+            <button class="btn btn-success" id="btnProcessSelected" type="button" disabled>
+              Processar Selecionados (0)
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="chk-col"><input type="checkbox" id="chkSelectAll" title="Selecionar visíveis" /></th>
+                <th>NUARQUIVO</th>
+                <th>Nº CT-e</th>
+                <th>Emissão</th>
+                <th>Importação</th>
+                <th>Parceiro / Emitente</th>
+                <th class="num">Valor</th>
+                <th>TOP Atual</th>
+                <th>TOP Destino</th>
+                <th>Chave de Acesso CT-e</th>
+                <th>NUNOTA</th>
+                <th>Resultado</th>
+              </tr>
+            </thead>
+            <tbody id="ctesBody">
+              <tr><td colspan="12" class="empty">Carregando CT-es...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- ABA 2: RENEGOCIAÇÃO DE FATURAS DAS TRANSPORTADORAS (PDF)            -->
+    <!-- =================================================================== -->
+    <div id="tabReneg" class="tab-pane hidden">
+      <!-- Upload da Fatura PDF -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>1. Importar Fatura da Transportadora (PDF)</h2>
+            <p class="hint">Solte ou selecione o PDF da fatura/boleto (Ouro Negro, TW/SSW, Alfa, etc.) para identificar automaticamente os CT-es no Sankhya.</p>
+          </div>
+          <div class="actions-row">
+            <label class="btn btn-primary" for="pdfInput">Selecionar Fatura PDF</label>
+            <input type="file" id="pdfInput" accept="application/pdf,.pdf" hidden />
+            <button class="btn btn-ghost btn-sm" id="btnClearReneg" type="button">Limpar</button>
+          </div>
+        </div>
+
+        <div id="pdfDropZone" class="drop-zone">
+          <strong>Arraste o PDF da Fatura aqui</strong> ou clique em <em>Selecionar Fatura PDF</em>
+          <span class="hint" id="pdfFileName">Nenhum arquivo selecionado</span>
+        </div>
+      </section>
+
+      <!-- Resultado final em destaque (aparece após renegociar) -->
+      <section id="renegResultBanner" class="card result-banner hidden">
+        <div>
+          <span class="result-tag">Renegociação Concluída no Sankhya</span>
+          <h2 id="resBannerTitle">Título Gerado com Sucesso!</h2>
+        </div>
+        <div class="result-metrics">
+          <div class="metric-box">
+            <span>NUFIN Gerado (NU)</span>
+            <strong id="resNuFin">-</strong>
+          </div>
+          <div class="metric-box">
+            <span>Nº Renegociação</span>
+            <strong id="resNuReneg">-</strong>
+          </div>
+          <div class="metric-box">
+            <span>Valor Total Gerado</span>
+            <strong id="resVlrTotal">-</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Resumo da Fatura + Parâmetros do Novo Título -->
+      <section class="card" id="renegConfigCard">
+        <div class="card-header">
+          <div>
+            <h2>2. Conferência da Fatura & Dados para Renegociação</h2>
+            <p class="hint" id="renegPartnerInfo">Importe um PDF para carregar os dados da transportadora e cruzar com o Financeiro (TGFFIN).</p>
+          </div>
+          <div id="renegDiffBadge" class="badge badge-other">Aguardando PDF</div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span>CT-es no PDF</span>
+            <strong id="kpiQtdPdf">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span>Títulos Abertos Encontrados</span>
+            <strong id="kpiQtdSnk">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span>Valor Total no PDF</span>
+            <strong id="kpiVlrPdf">R$ 0,00</strong>
+          </div>
+          <div class="kpi-card">
+            <span>Soma Selecionada no Sankhya</span>
+            <strong id="kpiVlrSnk">R$ 0,00</strong>
+          </div>
+        </div>
+
+        <div class="reneg-form-grid">
+          <div class="field">
+            <label for="renNumNota">Nº Fatura / Documento</label>
+            <input type="number" id="renNumNota" class="input-sm" placeholder="Nº Documento" />
+          </div>
+          <div class="field">
+            <label for="renDtVenc">Vencimento da Fatura</label>
+            <input type="date" id="renDtVenc" class="input-sm" />
+          </div>
+          <div class="field">
+            <label for="renCodCenCus">Centro de Resultado</label>
+            <input type="number" id="renCodCenCus" class="input-sm" value="50000" />
+          </div>
+          <div class="field">
+            <label for="renCodNat">Natureza</label>
+            <input type="number" id="renCodNat" class="input-sm" value="2060101" />
+          </div>
+          <div class="field">
+            <label for="renCodTipTit">Tipo Título</label>
+            <input type="number" id="renCodTipTit" class="input-sm" value="4" title="Código do Tipo de Título (4 = Boleto)" />
+          </div>
+          <div class="field">
+            <label for="renCodBco">Banco / Conta</label>
+            <div class="inline-pair">
+              <input type="number" id="renCodBco" class="input-sm" value="341" title="Código do Banco" />
+              <input type="number" id="renCodCta" class="input-sm" value="3" title="Código da Conta" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="renHistorico">Histórico (opcional)</label>
+            <input type="text" id="renHistorico" class="input-sm" placeholder="Ex: Fatura transportadora..." />
+          </div>
+          <div class="field field-actions">
+            <button class="btn btn-success" id="btnExecutarReneg" type="button" disabled>
+              Renegociar Títulos (0)
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tabela de CT-es identificados na Fatura -->
+      <section class="card">
+        <div class="card-header">
+          <h2>3. CT-es Identificados na Fatura vs. Títulos no Sankhya (TGFFIN)</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="chk-col"><input type="checkbox" id="chkRenegAll" title="Selecionar todos disponíveis" /></th>
+                <th>Nº CT-e (PDF)</th>
+                <th class="num">Valor no PDF</th>
+                <th>NUFIN (Sankhya)</th>
+                <th>NUNOTA</th>
+                <th>Parceiro no Sankhya</th>
+                <th class="num">Valor no Sankhya</th>
+                <th>Venc. Original</th>
+                <th>Situação</th>
+              </tr>
+            </thead>
+            <tbody id="renegRowsBody">
+              <tr><td colspan="9" class="empty">Importe um PDF de fatura acima para listar os CT-es.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- Log de Atividades Compartilhado -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Log de Atividades</h2>
+        <button class="btn btn-ghost btn-sm" id="btnClearLog" type="button">Limpar log</button>
+      </div>
+      <pre id="logBox" class="log-box">Iniciando conexão automática com a API do Sankhya...</pre>
+    </section>
+  </main>
+
+  <script src="app.js?v=8"></script>
+</body>
+</html>
