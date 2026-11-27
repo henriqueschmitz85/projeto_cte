@@ -1,9 +1,9 @@
 const STORAGE_PARTNER_TOP_KEY = 'snk_cte_partner_tops_v1';
+const STORAGE_APP_PWD_KEY = 'snk_cte_app_pwd_v1';
 
-const API_BASE =
-  location.protocol.startsWith('http') && location.port === '3000'
-    ? ''
-    : 'http://localhost:3000';
+// Usa o próprio domínio atual quando publicado na web (ex: Vercel) ou em localhost:3000;
+// só força localhost:3000 se o HTML for aberto direto do disco (file://)
+const API_BASE = location.protocol === 'file:' ? 'http://localhost:3000' : '';
 
 const state = {
   topDhAlter: {},
@@ -43,20 +43,33 @@ function setQuickRange(days) {
   el('dtFim').value = toInputDate(end);
 }
 
-async function apiPost(path, payload) {
+async function apiPost(path, payload, retryAuth = true) {
   let res;
+  const savedPwd = localStorage.getItem(STORAGE_APP_PWD_KEY) || '';
+  const headers = { 'Content-Type': 'application/json' };
+  if (savedPwd) headers['X-App-Password'] = savedPwd;
+
   try {
     res = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
   } catch {
     throw new Error(
-      'Não foi possível conectar ao servidor local (http://localhost:3000). Verifique se "node server.js" está em execução.'
+      API_BASE
+        ? 'Não foi possível conectar ao servidor local (http://localhost:3000). Verifique se "node server.js" está em execução.'
+        : 'Falha de rede ao comunicar com a API do servidor.'
     );
   }
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.code === 'APP_AUTH_REQUIRED' && retryAuth) {
+    const pwd = prompt('Digite a senha de acesso ao sistema:');
+    if (pwd !== null) {
+      localStorage.setItem(STORAGE_APP_PWD_KEY, pwd.trim());
+      return apiPost(path, payload, false);
+    }
+  }
   if (!res.ok || data.error) {
     throw new Error(data.error || `Erro HTTP ${res.status}`);
   }

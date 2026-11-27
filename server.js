@@ -20,16 +20,17 @@ loadEnv();
 
 const PORT = Number(process.env.PORT || 3000);
 const SANKHYA_BASE = 'https://api.sankhya.com.br';
-const { CLIENT_ID, CLIENT_SECRET, API_TOKEN } = process.env;
-
-if (!CLIENT_ID || !CLIENT_SECRET || !API_TOKEN) {
-  console.error('Erro: CLIENT_ID, CLIENT_SECRET e API_TOKEN precisam estar definidos no .env');
-  process.exit(1);
-}
 
 let tokenCache = { token: null, expiresAt: 0 };
 
 async function getAccessToken(forceRefresh = false) {
+  const { CLIENT_ID, CLIENT_SECRET, API_TOKEN } = process.env;
+  if (!CLIENT_ID || !CLIENT_SECRET || !API_TOKEN) {
+    throw new Error(
+      'Credenciais não configuradas no servidor (CLIENT_ID, CLIENT_SECRET e API_TOKEN). Na Vercel, cadastre-as em Settings -> Environment Variables e faça Redeploy.'
+    );
+  }
+
   if (!forceRefresh && tokenCache.token && Date.now() < tokenCache.expiresAt) {
     return tokenCache.token;
   }
@@ -685,6 +686,12 @@ async function sankhyaRenegociarTitulos(payload) {
 }
 
 function readJsonBody(req) {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'object') return Promise.resolve(req.body);
+    if (typeof req.body === 'string') {
+      return Promise.resolve(req.body ? JSON.parse(req.body) : {});
+    }
+  }
   return new Promise((resolve, reject) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
@@ -702,7 +709,7 @@ function readJsonBody(req) {
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-App-Password');
 }
 
 function sendJson(res, status, obj) {
@@ -711,39 +718,47 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-};
-
-const server = http.createServer(async (req, res) => {
+async function handleApiRoute(req, res, forcedPathname = null) {
   try {
     setCorsHeaders(res);
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
     }
-    const url = new URL(req.url, `http://localhost:${PORT}`);
 
-    if (req.method === 'GET' && url.pathname === '/api/status') {
+    // Proteção opcional por senha (caso APP_PASSWORD esteja configurada na Vercel)
+    const appPassword = (process.env.APP_PASSWORD || '').trim();
+    if (appPassword) {
+      const provided = String(req.headers['x-app-password'] || '').trim();
+      if (provided !== appPassword) {
+        return sendJson(res, 401, {
+          error: 'Senha de acesso inválida ou não informada.',
+          code: 'APP_AUTH_REQUIRED',
+        });
+      }
+    }
+
+    const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+    const pathname = forcedPathname || url.pathname;
+
+    if (req.method === 'GET' && pathname === '/api/status') {
       await getAccessToken();
       return sendJson(res, 200, { connected: true });
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/query') {
+    if (req.method === 'POST' && pathname === '/api/query') {
       const { sql } = await readJsonBody(req);
       const rows = await queryRows(sql);
       return sendJson(res, 200, { rows });
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/save-record') {
+    if (req.method === 'POST' && pathname === '/api/save-record') {
       const { entityName, pk, fields } = await readJsonBody(req);
       const out = await saveEntityRecord(entityName, pk || {}, fields);
       return sendJson(res, 200, { ok: true, result: out });
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/processar-arquivo') {
+    if (req.method === 'POST' && pathname === '/api/processar-arquivo') {
       const { nuArquivo, targetTop, dataVencBr } = await readJsonBody(req);
       const out = await sankhyaProcessarXml(
         Number(nuArquivo),
@@ -753,16 +768,38 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, out);
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/confirmar-nota') {
+    if (req.method === 'POST' && pathname === '/api/confirmar-nota') {
       const { nuNota } = await readJsonBody(req);
       const out = await sankhyaConfirmarNota(Number(nuNota));
       return sendJson(res, 200, out);
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/renegociar') {
+    if (req.method === 'POST' && pathname === '/api/renegociar') {
       const body = await readJsonBody(req);
       const out = await sankhyaRenegociarTitulos(body);
       return sendJson(res, 200, out);
+    }
+
+    return false;
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+    return true;
+  }
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+};
+
+if (require.main === module) {
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+    if (url.pathname.startsWith('/api/')) {
+      const handled = await handleApiRoute(req, res);
+      if (handled !== false) return;
+      return sendJson(res, 404, { error: 'Rota de API não encontrada' });
     }
 
     const filePath = path.join(
@@ -779,20 +816,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     sendJson(res, 404, { error: 'Rota não encontrada' });
-  } catch (err) {
-    sendJson(res, 500, { error: err.message });
-  }
-});
-
-getAccessToken()
-  .then(() => {
-    console.log('Conectado na API do Sankhya com sucesso usando o .env!');
-  })
-  .catch((err) => {
-    console.error('Aviso na conexão inicial com Sankhya:', err.message);
-  })
-  .finally(() => {
-    server.listen(PORT, () => {
-      console.log(`Sistema disponível em: http://localhost:${PORT}`);
-    });
   });
+
+  getAccessToken()
+    .then(() => {
+      console.log('Conectado na API do Sankhya com sucesso usando o .env!');
+    })
+    .catch((err) => {
+      console.error('Aviso na conexão inicial com Sankhya:', err.message);
+    })
+    .finally(() => {
+      server.listen(PORT, () => {
+        console.log(`Sistema disponível em: http://localhost:${PORT}`);
+      });
+    });
+}
+
+module.exports = { handleApiRoute };
