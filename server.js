@@ -75,7 +75,13 @@ async function sankhyaJson(moduleName, serviceName, requestBody) {
       },
       body: JSON.stringify({ serviceName, requestBody }),
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text().catch(() => '');
+    let data = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = { _raw: rawText };
+    }
     return { res, data };
   };
 
@@ -88,8 +94,21 @@ async function sankhyaJson(moduleName, serviceName, requestBody) {
   }
 
   if (!res.ok || (data.status !== '1' && data.status !== '2')) {
+    // Extrai mensagem legível mesmo quando o Sankhya devolve HTML/texto (ex: HTTP 500)
+    const rawSnippet = data._raw
+      ? String(data._raw)
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 300)
+      : '';
     throw new Error(
-      data.statusMessage || data.error?.descricao || `Erro Sankhya (HTTP ${res.status}, status=${data.status}) em ${serviceName}`
+      data.statusMessage ||
+        data.error?.descricao ||
+        data.error?.message ||
+        data.message ||
+        (rawSnippet ? `Sankhya HTTP ${res.status}: ${rawSnippet}` : '') ||
+        `Erro Sankhya (HTTP ${res.status}) em ${serviceName}`
     );
   }
   return data.responseBody || {};
@@ -592,8 +611,30 @@ async function sankhyaConfirmarNota(nuNota) {
       ],
     },
   };
-  const respBody = await sankhyaJson('mgecom', 'CACSP.confirmarNota', reqBody);
-  return { ok: true, respBody };
+  const readStatus = async () => {
+    const rows = await loadRecords(
+      'CabecalhoNota',
+      ['NUNOTA', 'STATUSNOTA'],
+      `this.NUNOTA = ${Number(nuNota)}`,
+      { maxPages: 1 }
+    );
+    return rows[0]?.STATUSNOTA || null;
+  };
+
+  let lastErr = null;
+  for (let tentativa = 1; tentativa <= 2; tentativa++) {
+    try {
+      const respBody = await sankhyaJson('mgecom', 'CACSP.confirmarNota', reqBody);
+      return { ok: true, respBody };
+    } catch (err) {
+      lastErr = err;
+      // O Sankhya às vezes devolve HTTP 500 mesmo tendo confirmado: confere o status real da nota
+      const st = await readStatus().catch(() => null);
+      if (st === 'L') return { ok: true, confirmedAfterError: true };
+      if (tentativa === 1) await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw lastErr;
 }
 
 function formatBrDate(date = new Date()) {
