@@ -95,14 +95,312 @@ async function sankhyaJson(moduleName, serviceName, requestBody) {
   return data.responseBody || {};
 }
 
-async function queryRows(sql) {
-  const body = await sankhyaJson('mge', 'DbExplorerSP.executeQuery', { sql });
-  const fields = (body.fieldsMetadata || []).map((f) => f.name);
-  return (body.rows || []).map((r) => {
-    const obj = {};
-    fields.forEach((f, i) => (obj[f] = r[i]));
-    return obj;
-  });
+async function loadRecords(rootEntity, fields, criteriaExpr = '', { orderBy = '', maxPages = 10 } = {}) {
+  const fieldList = Array.isArray(fields) ? fields : String(fields).split(',').map((s) => s.trim());
+  const allRows = [];
+
+  for (let page = 0; page < maxPages; page++) {
+    const dataSet = {
+      rootEntity,
+      includePresentationFields: 'N',
+      offsetPage: String(page),
+      entity: { fieldset: { list: fieldList.join(',') } },
+    };
+    if (criteriaExpr) {
+      dataSet.criteria = { expression: { $: criteriaExpr } };
+    }
+    if (orderBy) {
+      dataSet.orderByExpression = orderBy;
+    }
+
+    const body = await sankhyaJson('mge', 'CRUDServiceProvider.loadRecords', { dataSet });
+    const entities = body.entities || {};
+    const rawItems = entities.entity
+      ? Array.isArray(entities.entity)
+        ? entities.entity
+        : [entities.entity]
+      : [];
+
+    for (const item of rawItems) {
+      const obj = {};
+      fieldList.forEach((fName, idx) => {
+        const cell = item[`f${idx}`];
+        const val = cell && typeof cell === 'object' && '$' in cell ? cell.$ : null;
+        obj[fName] = val !== undefined && val !== '' ? val : null;
+      });
+      allRows.push(obj);
+    }
+
+    if (String(entities.hasMoreResult) !== 'true' || rawItems.length === 0) {
+      break;
+    }
+  }
+
+  return allRows;
+}
+
+function toNumOrNull(val) {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function loadByIds(rootEntity, idField, ids, fields) {
+  const uniqueIds = Array.from(new Set(ids.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0)));
+  const map = new Map();
+  for (let i = 0; i < uniqueIds.length; i += 200) {
+    const chunk = uniqueIds.slice(i, i + 200);
+    const rows = await loadRecords(
+      rootEntity,
+      fields,
+      `this.${idField} IN (${chunk.join(',')})`,
+      { maxPages: 5 }
+    );
+    for (const r of rows) {
+      const key = toNumOrNull(r[idField]);
+      if (key !== null) map.set(key, r);
+    }
+  }
+  return map;
+}
+
+async function handleStructuredQuery(body) {
+  const { action } = body || {};
+
+  if (action === 'loadTops') {
+    const rows = await loadRecords(
+      'TipoOperacao',
+      ['CODTIPOPER', 'DHALTER'],
+      'this.CODTIPOPER IN (108, 112)',
+      { orderBy: 'this.DHALTER DESC', maxPages: 4 }
+    );
+    const seen = new Set();
+    const out = [];
+    for (const r of rows) {
+      const top = toNumOrNull(r.CODTIPOPER);
+      if (top && !seen.has(top)) {
+        seen.add(top);
+        out.push({ CODTIPOPER: top, DHALTER: r.DHALTER });
+      }
+    }
+    return out;
+  }
+
+  if (action === 'loadCtes') {
+    const statusFiltro = Number(body.statusFiltro ?? 0);
+    const dateCol = body.dateCol === 'DHEMISS' ? 'DHEMISS' : 'DHIMPORT';
+    const dtIni = String(body.dtIni || '').trim();
+    const dtFim = String(body.dtFim || '').trim();
+
+    const parts = [`this.TIPO = 'C'`, `this.STATUS = ${statusFiltro}`];
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dtIni)) {
+      parts.push(`this.${dateCol} >= TO_DATE('${dtIni} 00:00:00', 'YYYY-MM-DD HH24:MI:SS')`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dtFim)) {
+      parts.push(`this.${dateCol} <= TO_DATE('${dtFim} 23:59:59', 'YYYY-MM-DD HH24:MI:SS')`);
+    }
+
+    const ixnRows = await loadRecords(
+      'ImportacaoXMLNotas',
+      [
+        'NUARQUIVO',
+        'NUMNOTA',
+        'CHAVEACESSO',
+        'STATUS',
+        'CODTIPOPER',
+        'CODPARC',
+        'XNOMEEMIT',
+        'DHEMISS',
+        'DHIMPORT',
+        'VLRNOTA',
+        'NUNOTA',
+      ],
+      parts.join(' AND '),
+      { orderBy: 'this.NUARQUIVO DESC', maxPages: 20 }
+    );
+
+    const [parcMap, cabMap] = await Promise.all([
+      loadByIds(
+        'Parceiro',
+        'CODPARC',
+        ixnRows.map((r) => r.CODPARC),
+        ['CODPARC', 'NOMEPARC', 'CGC_CPF']
+      ),
+      loadByIds(
+        'CabecalhoNota',
+        'NUNOTA',
+        ixnRows.map((r) => r.NUNOTA),
+        ['NUNOTA', 'CODTIPOPER', 'STATUSNOTA', 'CHAVENFE', 'CHAVECTE']
+      ),
+    ]);
+
+    return ixnRows.map((r) => {
+      const codParc = toNumOrNull(r.CODPARC);
+      const nuNota = toNumOrNull(r.NUNOTA);
+      const parc = codParc ? parcMap.get(codParc) : null;
+      const cab = nuNota ? cabMap.get(nuNota) : null;
+      return {
+        NUARQUIVO: toNumOrNull(r.NUARQUIVO),
+        NUMNOTA: toNumOrNull(r.NUMNOTA),
+        CHAVEACESSO: r.CHAVEACESSO || null,
+        STATUS: toNumOrNull(r.STATUS) ?? 0,
+        CODTIPOPER: toNumOrNull(r.CODTIPOPER),
+        CODPARC: codParc,
+        NOMEPARC: parc?.NOMEPARC || null,
+        CGC_CPF: parc?.CGC_CPF || null,
+        XNOMEEMIT: r.XNOMEEMIT || null,
+        DHEMISS: r.DHEMISS || null,
+        DHIMPORT: r.DHIMPORT || null,
+        VLRNOTA: Number(r.VLRNOTA || 0),
+        NUNOTA: nuNota,
+        CAB_TOP: toNumOrNull(cab?.CODTIPOPER),
+        CAB_STATUSNOTA: cab?.STATUSNOTA || null,
+        CAB_CHAVENFE: cab?.CHAVENFE || null,
+        CAB_CHAVECTE: cab?.CHAVECTE || null,
+      };
+    });
+  }
+
+  if (action === 'checkCab') {
+    const nuNota = Number(body.nuNota || 0);
+    if (!nuNota) return [];
+    const rows = await loadRecords(
+      'CabecalhoNota',
+      ['NUNOTA', 'CODTIPOPER', 'STATUSNOTA'],
+      `this.NUNOTA = ${nuNota}`,
+      { maxPages: 1 }
+    );
+    return rows.map((r) => ({
+      NUNOTA: toNumOrNull(r.NUNOTA),
+      CODTIPOPER: toNumOrNull(r.CODTIPOPER) ?? 0,
+      STATUSNOTA: r.STATUSNOTA || 'P',
+    }));
+  }
+
+  if (action === 'matchTitulos') {
+    const cleanRaiz = String(body.cnpjRaiz || '').replace(/\D/g, '').slice(0, 8);
+    const nums = Array.isArray(body.nums)
+      ? Array.from(new Set(body.nums.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)))
+      : [];
+    if (!cleanRaiz || !nums.length) return [];
+
+    // 1. Busca todos os parceiros (Matriz e Filiais) da mesma raiz de CNPJ
+    const parcs = await loadRecords(
+      'Parceiro',
+      ['CODPARC', 'NOMEPARC', 'CGC_CPF'],
+      `this.CGC_CPF LIKE '${cleanRaiz}%'`,
+      { maxPages: 5 }
+    );
+    if (!parcs.length) return [];
+
+    const parcMap = new Map();
+    for (const p of parcs) {
+      const cp = toNumOrNull(p.CODPARC);
+      if (cp) parcMap.set(cp, p);
+    }
+    const codParcs = Array.from(parcMap.keys());
+    if (!codParcs.length) return [];
+
+    // 2. Busca títulos financeiros desses parceiros pelos números dos CT-es
+    const finRaw = [];
+    for (let i = 0; i < nums.length; i += 200) {
+      const chunk = nums.slice(i, i + 200);
+      const rows = await loadRecords(
+        'Financeiro',
+        [
+          'NUFIN',
+          'NUNOTA',
+          'NUMNOTA',
+          'NURENEG',
+          'RECDESP',
+          'DHBAIXA',
+          'VLRDESDOB',
+          'DTVENC',
+          'CODEMP',
+          'CODPARC',
+          'CODTIPOPER',
+          'CODCENCUS',
+          'CHAVECTE',
+        ],
+        `this.CODPARC IN (${codParcs.join(',')}) AND this.NUMNOTA IN (${chunk.join(',')})`,
+        { maxPages: 10 }
+      );
+      finRaw.push(...rows);
+    }
+    if (!finRaw.length) return [];
+
+    // 3. Completa CHAVECTE a partir da CabecalhoNota se algum título estiver sem CHAVECTE no financeiro
+    const missingChaveNotas = finRaw
+      .filter((r) => !r.CHAVECTE && r.NUNOTA)
+      .map((r) => r.NUNOTA);
+    const cabMap = missingChaveNotas.length
+      ? await loadByIds('CabecalhoNota', 'NUNOTA', missingChaveNotas, ['NUNOTA', 'CHAVECTE'])
+      : new Map();
+
+    // 4. Se algum título já foi renegociado, busca o NUFIN gerado na renegociação
+    const renegNums = Array.from(
+      new Set(
+        finRaw
+          .map((r) => Math.abs(Number(r.NURENEG || 0)))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      )
+    );
+    const renegGeneratedMap = new Map();
+    for (let i = 0; i < renegNums.length; i += 200) {
+      const chunk = renegNums.slice(i, i + 200);
+      const genRows = await loadRecords(
+        'Financeiro',
+        ['NUFIN', 'NURENEG'],
+        `this.NURENEG IN (${chunk.join(',')}) AND this.RECDESP = -1`,
+        { orderBy: 'this.NUFIN DESC', maxPages: 5 }
+      );
+      for (const g of genRows) {
+        const nr = toNumOrNull(g.NURENEG);
+        const nf = toNumOrNull(g.NUFIN);
+        if (nr && nf && !renegGeneratedMap.has(nr)) {
+          renegGeneratedMap.set(nr, nf);
+        }
+      }
+    }
+
+    const mapped = finRaw.map((r) => {
+      const codParc = toNumOrNull(r.CODPARC);
+      const nuNota = toNumOrNull(r.NUNOTA);
+      const nuReneg = toNumOrNull(r.NURENEG);
+      const parc = codParc ? parcMap.get(codParc) : null;
+      const cab = nuNota ? cabMap.get(nuNota) : null;
+      return {
+        NUFIN: toNumOrNull(r.NUFIN),
+        NUNOTA: nuNota,
+        NUMNOTA: toNumOrNull(r.NUMNOTA),
+        NURENEG: nuReneg,
+        RECDESP: toNumOrNull(r.RECDESP) ?? 0,
+        DHBAIXA: r.DHBAIXA || null,
+        VLRDESDOB: Number(r.VLRDESDOB || 0),
+        DTVENC: r.DTVENC || null,
+        CODEMP: toNumOrNull(r.CODEMP) ?? 2,
+        CODPARC: codParc,
+        NOMEPARC: parc?.NOMEPARC || '',
+        CGC_CPF: parc?.CGC_CPF || '',
+        CODTIPOPER: toNumOrNull(r.CODTIPOPER),
+        CODCENCUS: toNumOrNull(r.CODCENCUS),
+        CHAVECTE: r.CHAVECTE || cab?.CHAVECTE || null,
+        NUFIN_GERADO: nuReneg ? renegGeneratedMap.get(Math.abs(nuReneg)) || null : null,
+      };
+    });
+
+    // Ordena priorizando títulos em aberto (RECDESP = -1, sem baixa e sem renegociação) e mais recentes
+    mapped.sort((a, b) => {
+      const aOpen = a.RECDESP === -1 && !a.DHBAIXA && !a.NURENEG ? 0 : 1;
+      const bOpen = b.RECDESP === -1 && !b.DHBAIXA && !b.NURENEG ? 0 : 1;
+      if (aOpen !== bOpen) return aOpen - bOpen;
+      return (b.NUFIN || 0) - (a.NUFIN || 0);
+    });
+
+    return mapped;
+  }
+
+  throw new Error('Operação de consulta inválida.');
 }
 
 async function saveEntityRecord(entityName, pk, fields) {
@@ -257,18 +555,22 @@ async function sankhyaProcessarXml(nuArquivo, targetTop = 108, dataVencBr = '') 
   const respBody = await sankhyaJson('mgecom', 'ImportacaoXMLNotasSP.processarArquivo', reqBody);
 
   const check = (
-    await queryRows(
-      `SELECT NUNOTA, STATUS, SUBSTR(DETALHESIMPORTACAO, 1, 350) AS DET FROM TGFIXN WHERE NUARQUIVO = ${Number(nuArquivo)}`
+    await loadRecords(
+      'ImportacaoXMLNotas',
+      ['NUARQUIVO', 'NUNOTA', 'STATUS', 'DETALHESIMPORTACAO'],
+      `this.NUARQUIVO = ${Number(nuArquivo)}`,
+      { maxPages: 1 }
     )
   )[0];
 
   const avisoResp = extractAvisoFromResponse(respBody);
+  const det = check?.DETALHESIMPORTACAO ? String(check.DETALHESIMPORTACAO).slice(0, 350) : null;
 
   return {
     ok: true,
-    nuNota: check?.NUNOTA || null,
-    status: check?.STATUS,
-    detalhes: check?.DET || avisoResp || null,
+    nuNota: toNumOrNull(check?.NUNOTA),
+    status: toNumOrNull(check?.STATUS),
+    detalhes: det || avisoResp || null,
     respBody,
   };
 }
@@ -308,6 +610,12 @@ function formatBrDateTime(date = new Date()) {
   return `${formatBrDate(date)} ${hh}:${mi}:${ss}`;
 }
 
+function ensureFullBrDateTime(val, fallback) {
+  if (!val) return fallback;
+  const s = String(val).trim();
+  return s.includes(':') ? s : `${s} 00:00:00`;
+}
+
 async function sankhyaRenegociarTitulos(payload) {
   const {
     nufinsOriginais = [],
@@ -332,34 +640,66 @@ async function sankhyaRenegociarTitulos(payload) {
 
   const refNufin = Number(nufinsOriginais[0]);
 
-  // Busca os metadados do primeiro título original e o DHALTER oficial da TOP para montar o record completo exigido pelo RenegociacaoSP.renegociar
-  const origRows = await queryRows(`
-    SELECT
-      f.NUFIN,
-      f.NUNOTA,
-      f.NUMNOTA,
-      NVL(f.SERIENOTA, '0') AS SERIENOTA,
-      f.CODPARC,
-      p.CGC_CPF,
-      f.CODEMP,
-      f.CODTIPOPER,
-      TO_CHAR(f.DHTIPOPER, 'DD/MM/YYYY HH24:MI:SS') AS DHTIPOPER_STR,
-      TO_CHAR(NVL(f.DTENTSAI, SYSDATE), 'DD/MM/YYYY') || ' 00:00:00' AS DTENTSAI_STR,
-      TO_CHAR(NVL(f.DTPRAZO, SYSDATE), 'DD/MM/YYYY') || ' 00:00:00' AS DTPRAZO_STR,
-      f.CODNAT,
-      f.CODCENCUS,
-      f.CHAVECTE,
-      f.CODCIDINICTE,
-      f.CODCIDFIMCTE,
-      (SELECT MAX(TO_CHAR(t.DHALTER, 'DD/MM/YYYY HH24:MI:SS')) FROM TGFTOP t WHERE t.CODTIPOPER = ${Number(codTipOper || 108)}) AS DHTOP_TARGET
-    FROM TGFFIN f
-    JOIN TGFPAR p ON p.CODPARC = f.CODPARC
-    WHERE f.NUFIN = ${refNufin}
-  `);
-  const orig = origRows[0] || {};
+  // Busca metadados via CRUDServiceProvider.loadRecords (não depende de DbExplorerSP)
+  const [finOrigRows, topRows] = await Promise.all([
+    loadRecords(
+      'Financeiro',
+      [
+        'NUFIN',
+        'NUNOTA',
+        'NUMNOTA',
+        'SERIENOTA',
+        'CODPARC',
+        'CODEMP',
+        'CODTIPOPER',
+        'DHTIPOPER',
+        'DTENTSAI',
+        'DTPRAZO',
+        'CODNAT',
+        'CODCENCUS',
+        'CHAVECTE',
+        'CODCIDINICTE',
+        'CODCIDFIMCTE',
+      ],
+      `this.NUFIN = ${refNufin}`,
+      { maxPages: 1 }
+    ),
+    loadRecords(
+      'TipoOperacao',
+      ['CODTIPOPER', 'DHALTER'],
+      `this.CODTIPOPER = ${Number(codTipOper || 108)}`,
+      { orderBy: 'this.DHALTER DESC', maxPages: 1 }
+    ),
+  ]);
+
+  const fOrig = finOrigRows[0] || {};
+  const targetParcId = Number(codParc || fOrig.CODPARC || 0);
+  const parcRows = targetParcId
+    ? await loadRecords('Parceiro', ['CODPARC', 'CGC_CPF'], `this.CODPARC = ${targetParcId}`, {
+        maxPages: 1,
+      })
+    : [];
 
   const now = new Date();
   const todayBr = `${formatBrDate(now)} 00:00:00`;
+  const orig = {
+    NUNOTA: toNumOrNull(fOrig.NUNOTA),
+    NUMNOTA: toNumOrNull(fOrig.NUMNOTA),
+    SERIENOTA: fOrig.SERIENOTA ?? '0',
+    CODPARC: toNumOrNull(fOrig.CODPARC),
+    CGC_CPF: parcRows[0]?.CGC_CPF || '',
+    CODEMP: toNumOrNull(fOrig.CODEMP) ?? 2,
+    DHTIPOPER_STR: fOrig.DHTIPOPER || null,
+    DTENTSAI_STR: ensureFullBrDateTime(fOrig.DTENTSAI, todayBr),
+    DTPRAZO_STR: ensureFullBrDateTime(fOrig.DTPRAZO, null),
+    CODNAT: toNumOrNull(fOrig.CODNAT),
+    CODCENCUS: toNumOrNull(fOrig.CODCENCUS),
+    CHAVECTE: fOrig.CHAVECTE || '',
+    CODCIDINICTE: toNumOrNull(fOrig.CODCIDINICTE),
+    CODCIDFIMCTE: toNumOrNull(fOrig.CODCIDFIMCTE),
+    DHTOP_TARGET: topRows[0]?.DHALTER || null,
+  };
+
   const nowBrFull = formatBrDateTime(now);
   const vencFull = dtVencBr.includes(':') ? dtVencBr : `${dtVencBr} 00:00:00`;
   const vlrNum = Number(Number(vlrTotal).toFixed(2));
@@ -657,11 +997,14 @@ async function sankhyaRenegociarTitulos(payload) {
 
   const respBody = await sankhyaJson('mgefin', 'RenegociacaoSP.renegociar', reqBody);
 
-  // Consulta o novo NUFIN e NURENEG gerados a partir de um dos títulos originais renegociados
-  const origCheck = await queryRows(
-    `SELECT ABS(NURENEG) AS NURENEG FROM TGFFIN WHERE NUFIN = ${refNufin}`
+  // Consulta o novo NUFIN e NURENEG gerados via CRUDServiceProvider.loadRecords
+  const origCheck = await loadRecords(
+    'Financeiro',
+    ['NUFIN', 'NURENEG'],
+    `this.NUFIN = ${refNufin}`,
+    { maxPages: 1 }
   );
-  let nuRenegGerado = origCheck[0]?.NURENEG || null;
+  let nuRenegGerado = origCheck[0]?.NURENEG ? Math.abs(Number(origCheck[0].NURENEG)) : null;
   if (!nuRenegGerado) {
     const respStr = JSON.stringify(respBody || {});
     const mRen = respStr.match(/n[uú]mero\s+(\d+)/i) || respStr.match(/"nureneg"\s*:\s*"?(\d+)"?/i);
@@ -670,10 +1013,19 @@ async function sankhyaRenegociarTitulos(payload) {
 
   let novoTitulo = null;
   if (nuRenegGerado) {
-    const novos = await queryRows(
-      `SELECT NUFIN, NURENEG, VLRDESDOB, DTVENC, NUMNOTA FROM TGFFIN WHERE NURENEG = ${Number(nuRenegGerado)} AND RECDESP = -1 ORDER BY NUFIN DESC`
+    const novos = await loadRecords(
+      'Financeiro',
+      ['NUFIN', 'NURENEG', 'VLRDESDOB', 'DTVENC', 'NUMNOTA'],
+      `this.NURENEG = ${Number(nuRenegGerado)} AND this.RECDESP = -1`,
+      { orderBy: 'this.NUFIN DESC', maxPages: 1 }
     );
-    novoTitulo = novos[0] || null;
+    if (novos[0]) {
+      novoTitulo = {
+        NUFIN: toNumOrNull(novos[0].NUFIN),
+        NURENEG: toNumOrNull(novos[0].NURENEG),
+        VLRDESDOB: Number(novos[0].VLRDESDOB ?? vlrNum),
+      };
+    }
   }
 
   return {
@@ -747,8 +1099,8 @@ async function handleApiRoute(req, res, forcedPathname = null) {
     }
 
     if (req.method === 'POST' && pathname === '/api/query') {
-      const { sql } = await readJsonBody(req);
-      const rows = await queryRows(sql);
+      const body = await readJsonBody(req);
+      const rows = await handleStructuredQuery(body);
       return sendJson(res, 200, { rows });
     }
 

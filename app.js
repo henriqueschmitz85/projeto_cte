@@ -76,16 +76,25 @@ async function apiPost(path, payload, retryAuth = true) {
   return data;
 }
 
-async function executeSql(sql) {
-  const data = await apiPost('/api/query', { sql });
+async function queryBackend(payload) {
+  const data = await apiPost('/api/query', payload);
   return data.rows || [];
 }
 
 function formatSnkDate(raw) {
   if (!raw) return '-';
-  const m = String(raw).match(/^(\d{2})(\d{2})(\d{4})(?:\s+(\d{2}:\d{2}))?/);
-  if (!m) return raw;
-  return m[4] ? `${m[1]}/${m[2]}/${m[3]} ${m[4]}` : `${m[1]}/${m[2]}/${m[3]}`;
+  const s = String(raw).trim();
+  const mNoSlash = s.match(/^(\d{2})(\d{2})(\d{4})(?:\s+(\d{2}:\d{2}))?/);
+  if (mNoSlash) {
+    return mNoSlash[4]
+      ? `${mNoSlash[1]}/${mNoSlash[2]}/${mNoSlash[3]} ${mNoSlash[4]}`
+      : `${mNoSlash[1]}/${mNoSlash[2]}/${mNoSlash[3]}`;
+  }
+  const mSlash = s.match(/^(\d{2}\/\d{2}\/\d{4})(?:\s+(\d{2}:\d{2}))?/);
+  if (mSlash) {
+    return mSlash[2] && mSlash[2] !== '00:00' ? `${mSlash[1]} ${mSlash[2]}` : mSlash[1];
+  }
+  return s;
 }
 
 function formatSnkDateTimeForSave(raw) {
@@ -111,12 +120,7 @@ function partnerKeyOf(row) {
 
 async function loadTopMetadata() {
   if (state.topDhAlter[108] && state.topDhAlter[112]) return;
-  const rows = await executeSql(`
-    SELECT CODTIPOPER, DHALTER
-    FROM TGFTOP t
-    WHERE CODTIPOPER IN (108, 112)
-      AND DHALTER = (SELECT MAX(t2.DHALTER) FROM TGFTOP t2 WHERE t2.CODTIPOPER = t.CODTIPOPER)
-  `);
+  const rows = await queryBackend({ action: 'loadTops' });
   for (const r of rows) {
     state.topDhAlter[r.CODTIPOPER] = formatSnkDateTimeForSave(r.DHALTER);
   }
@@ -134,14 +138,6 @@ async function loadCtes() {
     const dtIni = el('dtIni').value;
     const dtFim = el('dtFim').value;
 
-    const whereParts = [`TRIM(i.TIPO) = 'C'`, `i.STATUS = ${statusFiltro}`];
-    if (dtIni && /^\d{4}-\d{2}-\d{2}$/.test(dtIni)) {
-      whereParts.push(`i.${dateCol} >= TO_DATE('${dtIni} 00:00:00', 'YYYY-MM-DD HH24:MI:SS')`);
-    }
-    if (dtFim && /^\d{4}-\d{2}-\d{2}$/.test(dtFim)) {
-      whereParts.push(`i.${dateCol} <= TO_DATE('${dtFim} 23:59:59', 'YYYY-MM-DD HH24:MI:SS')`);
-    }
-
     const periodoTxt = dtIni || dtFim ? `${dtIni || '...'} até ${dtFim || '...'}` : 'sem limite de data';
     log(`Consultando CT-es (STATUS=${statusFiltro}, ${dateCol}: ${periodoTxt})...`);
 
@@ -150,33 +146,13 @@ async function loadCtes() {
     badge.textContent = 'Conectado ao Sankhya';
     badge.classList.add('online');
 
-    const rows = await executeSql(`
-      SELECT * FROM (
-        SELECT
-          i.NUARQUIVO,
-          i.NUMNOTA,
-          i.CHAVEACESSO,
-          i.STATUS,
-          i.CODTIPOPER,
-          i.CODPARC,
-          p.NOMEPARC,
-          p.CGC_CPF,
-          i.XNOMEEMIT,
-          i.DHEMISS,
-          i.DHIMPORT,
-          i.VLRNOTA,
-          i.NUNOTA,
-          c.CODTIPOPER AS CAB_TOP,
-          c.STATUSNOTA AS CAB_STATUSNOTA,
-          c.CHAVENFE AS CAB_CHAVENFE,
-          c.CHAVECTE AS CAB_CHAVECTE
-        FROM TGFIXN i
-        LEFT JOIN TGFPAR p ON p.CODPARC = i.CODPARC
-        LEFT JOIN TGFCAB c ON c.NUNOTA = i.NUNOTA
-        WHERE ${whereParts.join(' AND ')}
-        ORDER BY i.NUARQUIVO DESC
-      ) WHERE ROWNUM <= 1000
-    `);
+    const rows = await queryBackend({
+      action: 'loadCtes',
+      statusFiltro,
+      dateCol,
+      dtIni,
+      dtFim,
+    });
 
     const pMap = new Map();
     for (const r of rows) {
@@ -440,7 +416,7 @@ async function processSingleCte(cte, dryRun) {
   );
 
   // Garantir que a nota na Central também fique com a TOP escolhida (108 ou 112)
-  const cabCheck = await executeSql(`SELECT CODTIPOPER, STATUSNOTA FROM TGFCAB WHERE NUNOTA = ${Number(nuNota)}`);
+  const cabCheck = await queryBackend({ action: 'checkCab', nuNota: Number(nuNota) });
   const currentCabTop = Number(cabCheck[0]?.CODTIPOPER || 0);
   const currentStatusNota = cabCheck[0]?.STATUSNOTA || 'P';
   let topAviso = '';
@@ -835,40 +811,12 @@ async function handlePdfUpload(file) {
 async function matchRenegItemsInSankhya(pdfItems, cnpjRaiz) {
   log(`Consultando títulos financeiros (TGFFIN) da transportadora no Sankhya...`);
 
-  // Divide em blocos de até 200 números de CT-e para consulta segura no Oracle
   const nums = pdfItems.map((it) => Number(it.numCte)).filter((n) => n > 0);
-  const snkRows = [];
-  for (let i = 0; i < nums.length; i += 200) {
-    const chunk = nums.slice(i, i + 200);
-    const rows = await executeSql(`
-      SELECT
-        f.NUFIN,
-        f.NUNOTA,
-        f.NUMNOTA,
-        f.NURENEG,
-        f.RECDESP,
-        f.DHBAIXA,
-        f.VLRDESDOB,
-        f.DTVENC,
-        f.CODEMP,
-        f.CODPARC,
-        p.NOMEPARC,
-        p.CGC_CPF,
-        f.CODTIPOPER,
-        f.CODCENCUS,
-        c.CHAVECTE,
-        CASE WHEN f.NURENEG IS NOT NULL THEN (
-          SELECT MAX(f2.NUFIN) FROM TGFFIN f2 WHERE f2.NURENEG = ABS(f.NURENEG) AND f2.RECDESP = -1
-        ) ELSE NULL END AS NUFIN_GERADO
-      FROM TGFFIN f
-      JOIN TGFPAR p ON p.CODPARC = f.CODPARC
-      LEFT JOIN TGFCAB c ON c.NUNOTA = f.NUNOTA
-      WHERE SUBSTR(p.CGC_CPF, 1, 8) = '${cnpjRaiz}'
-        AND f.NUMNOTA IN (${chunk.join(',')})
-      ORDER BY CASE WHEN f.RECDESP = -1 AND f.DHBAIXA IS NULL AND f.NURENEG IS NULL THEN 0 ELSE 1 END, f.NUFIN DESC
-    `);
-    snkRows.push(...rows);
-  }
+  const snkRows = await queryBackend({
+    action: 'matchTitulos',
+    cnpjRaiz,
+    nums,
+  });
 
   // Associa cada CT-e do PDF ao título correspondente no Sankhya
   const usedNufins = new Set();
