@@ -322,7 +322,7 @@ async function handleStructuredQuery(body) {
           'CODCENCUS',
           'CHAVECTE',
         ],
-        `this.CODPARC IN (${codParcs.join(',')}) AND this.NUMNOTA IN (${chunk.join(',')})`,
+        `this.CODPARC IN (${codParcs.join(',')}) AND this.NUMNOTA IN (${chunk.join(',')}) AND (this.NURENEG IS NULL OR this.NURENEG < 0)`,
         { maxPages: 10 }
       );
       finRaw.push(...rows);
